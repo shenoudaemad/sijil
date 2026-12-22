@@ -33,10 +33,13 @@ def cmd_info(args):
     print("records     %d" % len(records))
     if records:
         print("ids         %d .. %d" % (records[0].record_id, records[-1].record_id))
-        print("from        %s" % fmt(records[0].timestamp))
-        print("to          %s" % fmt(records[-1].timestamp))
-        span = records[-1].timestamp - records[0].timestamp
-        print("covers      %s" % span)
+        timed = [r for r in records if r.timestamp]
+        print("from        %s" % (fmt(timed[0].timestamp) if timed else "-"))
+        print("to          %s" % (fmt(timed[-1].timestamp) if timed else "-"))
+        if timed:
+            print("covers      %s" % (timed[-1].timestamp - timed[0].timestamp))
+        if len(timed) < len(records):
+            print("no time     %d of %d records have no readable timestamp" % (len(records) - len(timed), len(records)))
     # per chunk
     print()
     print("chunk  first id  last id  records")

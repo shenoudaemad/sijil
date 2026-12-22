@@ -11,6 +11,7 @@ Standard library only. Read-only: the log file is never written to.
 """
 
 import argparse
+import os
 import sys
 from datetime import datetime
 
@@ -114,8 +115,9 @@ def cmd_report(args):
         "<tr><td>%d</td><td>%s</td><td>%d</td></tr>" % (r.record_id, fmt(r.timestamp), r.raw_size)
         for r in records
     )
-    first = fmt(records[0].timestamp) if records else "-"
-    last = fmt(records[-1].timestamp) if records else "-"
+    timed = [r for r in records if r.timestamp]
+    first = fmt(timed[0].timestamp) if timed else "-"
+    last = fmt(timed[-1].timestamp) if timed else "-"
     html = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <title>sijil report - %(name)s</title>
@@ -134,7 +136,7 @@ def cmd_report(args):
 %(rows)s
 </tbody></table>
 </body></html>
-""" % dict(name=args.file, count=len(records), first=first, last=last, chunks=f.chunk_count,
+""" % dict(name=os.path.basename(args.file), count=len(records), first=first, last=last, chunks=f.chunk_count,
            bytes=len(f.data), id0=records[0].record_id if records else 0,
            id1=records[-1].record_id if records else 0, rows=rows)
     out = args.output or "report.html"

@@ -8,9 +8,9 @@
 *Competes with Microsoft Event Viewer and wevtutil: closed source, Windows only.*
 
 - **إحنا أحسن في**: بيشتغل على لينكس وماك، سطر أوامر واحد، مفيش تثبيت ولا حساب، وتقرير HTML من الملف نفسه.
-- **إحنا أقل في**: لسه مش بيستخرج حقول الحدث (EventID / Channel / Provider / EventData). v1 بيقرا هيكل الملف والسجلات والتواريخ وبيعمل فحص سلامة. مفيش واجهة رسومية.
+- **إحنا أقل في**: مفيش شرح نصي جاهز للحدث (الوصف اللي Event Viewer بيجيبه من ملفات الـprovider على ويندوز)، مفيش قراءة مباشرة من اللوج الشغال، مفيش كتابة ولا إصلاح، ومفيش واجهة رسومية.
 - *Better than them at: running on Linux and macOS, one command, no install, no account, an HTML report from the file itself.*
-- *Behind them at: field extraction (EventID / Channel / Provider / EventData) is not in v1. No GUI.*
+- *Behind them at: no human-readable event message text (Event Viewer pulls that from provider DLLs on Windows), no live-log reading, no writing or repair, no GUI.*
 
 ---
 
@@ -25,8 +25,10 @@
 | الأمر · Command | بيعمل إيه · What it does |
 | --- | --- |
 | `python3 sijil.py info LOG.evtx` | ملخص الملف: عدد الـchunks، السجلات، أول وآخر وقت، ومدى التغطية · file summary |
-| `python3 sijil.py list LOG.evtx` | سطر لكل سجل: الرقم، الوقت، الحجم · one line per record |
-| `python3 sijil.py query LOG.evtx --after 2020-10-23T21:58 --limit 20` | فلترة بالوقت · filter by time |
+| `python3 sijil.py list LOG.evtx` | سطر لكل حدث: الرقم، EventID، الوقت، القناة، الـprovider · one line per event |
+| `python3 sijil.py query LOG.evtx --event-id 1,11 --limit 20` | فلترة بـEventID (رقم، قايمة، أو مدى) · filter by event id |
+| `python3 sijil.py query LOG.evtx --channel Security --after 2020-10-23T21:58` | فلترة بالقناة والوقت · filter by channel and time |
+| `python3 sijil.py query LOG.evtx --data Image=cmd.exe --count` | فلترة على حقل جوه EventData · filter on an EventData field |
 | `python3 sijil.py check LOG.evtx` | فحص سلامة: الأرقام متسلسلة؟ الوقت ماشي لقدام؟ · integrity checks |
 | `python3 sijil.py report LOG.evtx -o report.html` | تقرير HTML من نفس البيانات · HTML report |
 
@@ -44,39 +46,43 @@ python3 sijil.py info sample.evtx
 
 ## الأرقام · The numbers
 
-التحقق مقابل قارئ مرجعي مفتوح (python-evtx) على ٥ ملفات حقيقية من مجموعة عامة:
+التحقق مقابل قارئ مرجعي مفتوح (python-evtx) على ٥ ملفات حقيقية من مجموعة عامة. المقارنة **حقل بحقل**، مش على العدد: EventRecordID، EventID، Channel، Provider، Computer، TimeCreated، وكل حقول EventData.
 
-| الملف · File | السجلات · records | المرجع · oracle | النتيجة · verdict |
+| الملف · File | الأحداث · events | حقول مقارنة · fields checked | النتيجة · verdict |
 | --- | --- | --- | --- |
-| a.evtx | 50 | 50 | مطابق · ok |
-| b.evtx | 23 | 23 | ok |
-| c.evtx | 565 | 565 | ok |
-| d.evtx | 11 | 11 | ok |
-| e.evtx | 122 | 122 | ok |
+| a.evtx | 50 | كل حدث | مطابق · 0 differences |
+| b.evtx | 23 | كل حدث | 0 differences |
+| c.evtx | 565 | كل حدث | 0 differences |
+| d.evtx | 11 | كل حدث | 0 differences |
+| e.evtx | 122 | كل حدث | 0 differences |
 
-`python3 verify.py samples/*.evtx` — عدد السجلات، أرقامها، وتواريخها كلها مطابقة للمرجع.
+`python3 verify.py samples/*.evtx` → `5 files, 771 records compared, 0 problems`.
+
+استثناء واحد مكتوب بصراحة: مقارنة TimeCreated بتسمح بفرق ١٠ ميكروثانية، لأن المرجع بيحوّل وقت ويندوز (دقة ١٠٠ نانوثانية) عن طريق float وبيخسر أجزاء من الميكروثانية، وإحنا بنحوّل بأعداد صحيحة.
 
 ## الصور · Screenshots
 
-**١. تقرير HTML اللي البرنامج نفسه طلّعه من ملف ٥٦٥ سجل.**
+**١. فلترة حقيقية بـEventID من سطر الأوامر** (`query --event-id 1 --limit 3` ثم `--count`).
 
-![sijil report header](assets/sijil-report-top.png)
+![sijil query by event id](assets/sijil-query.png)
 
-**٢. نفس التقرير لتحت: جدول السجلات (الرقم، الوقت، الحجم).**
+**٢. تقرير HTML اللي البرنامج نفسه طلّعه من ملف ٥٦٥ حدث: الملخص وأكتر EventID تكرارًا.**
+
+![sijil report summary](assets/sijil-report-top.png)
+
+**٣. نفس التقرير لتحت: جدول الأحداث (الرقم، EventID، الوقت، القناة، الـprovider).**
 
 ![sijil report table](assets/sijil-report-table.png)
 
-**٣. الرسم البياني: عدد السجلات في الدقيقة، محسوب من مخرجات `sijil.py list`.**
-
-![sijil chart: records per minute from one file](assets/sijil-chart.png)
-
 ## الحدود الصادقة · Honest limits
 
-- **مفيش استخراج حقول.** `EventID` و`Channel` و`Provider` و`EventData` مش في v1. اللي بيقراه: هيكل الملف، السجلات، الأوقات، والسلامة.
+- **مفيش شرح نصي للحدث.** بنطلّع الحقول (`EventID`، `Channel`، `Provider`، `Computer`، `TimeCreated`، `EventData`) بقيمها، لكن الوصف الطويل اللي Event Viewer بيعرضه بييجي من ملفات الـprovider على ويندوز، وإحنا مش بنقراها.
+- **مفيش قراءة مباشرة.** الأداة بتقرا ملف على الديسك. مش بتوصل للوج الشغال على ماشين ويندوز.
+- **مفيش كتابة ولا إصلاح.** قراءة بس؛ مش بتصلّح ملف تالف ولا بتضيف سجلات.
 - **التحقق على ٥ ملفات.** مش على كل إصدارات ويندوز ولا كل أحجام الملفات.
-- **مفيش كتابة ولا إصلاح.** الأداة قراءة بس؛ مش بتصلّح ملف تالف ولا بتضيف سجلات.
 - **الوقت UTC.** التوقيت جوّه الملف UTC، والأداة بتطبعه UTC من غير تحويل.
-- *No field extraction yet, verification on five files, read-only, times printed as UTC.*
+- **مفيش واجهة رسومية.** سطر أوامر وتقرير HTML.
+- *No human-readable event message text, no live-log reading, read-only, five-file verification, UTC, no GUI.*
 
 ## الرخصة · Licence
 

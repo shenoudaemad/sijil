@@ -245,9 +245,15 @@ class Record:
 class BinXml:
     """Reads the binary XML of one record, including its templates.
 
-    A record is a run of values (size, type, data) followed by one template
-    instance. The template body lives in the chunk; when it reaches a
-    substitution token it takes the next value from the record's value run.
+    A record's binary XML is: a template instance (which either defines the
+    template inline or points back to one already defined in the chunk), then
+    a run of substitution values, then nothing. The template body is walked as
+    a token stream; each substitution token names an index into the value run.
+
+    Value run layout (this is the part that is easy to get wrong):
+        dword   count
+        count * { word size, byte type, byte pad }
+        values, each `size` bytes, in the order of the descriptors
     """
 
     def __init__(self, data, start, chunk, chunk_offset=0):
@@ -255,9 +261,7 @@ class BinXml:
         self.pos = start
         self.chunk = chunk
         self.chunk_offset = chunk_offset     # where this buffer starts in the chunk
-        self.value_stream = None             # where substitution values come from
-        self.values = []                     # the record's substitution values, in order
-        self.limit = None                    # don't read values past the record end
+        self.values = []                     # substitution values, by index
 
     # ---- primitives ---------------------------------------------------------
     def byte(self):
@@ -276,109 +280,85 @@ class BinXml:
         return self.chunk_offset + self.pos
 
     # ---- values -------------------------------------------------------------
-    def decode(self, vtype, raw):
-        """Turn the bytes of one value into a Python value."""
-        if vtype == V_NULL:
+    def decode(self, vtype, raw, chunk_off=None):
+        """Turn the bytes of one value into a Python value.
+
+        chunk_off is where these bytes sit in the chunk; a nested binary XML
+        value needs it, because its names and its template offsets are
+        chunk-relative even though the bytes come from a value run.
+        """
+        base = vtype & 0x7F
+        if base == V_NULL:
             return None
-        if vtype == V_STRING:
+        if vtype & ARRAY_FLAG:
+            return self.decode_array(base, raw)
+        if base == V_STRING:
             return raw.decode("utf-16-le", "replace").rstrip("\x00")
-        if vtype == V_ANSI:
+        if base == V_ANSI:
             return raw.decode("utf-8", "replace").rstrip("\x00")
-        if vtype == V_BINARY:
+        if base == V_BINARY:
             return raw
-        if vtype == V_UINT8:
+        if base == V_UINT8:
             return raw[0] if raw else None
-        if vtype == V_INT8:
+        if base == V_INT8:
             return struct.unpack("<b", raw[:1])[0] if raw else None
-        if vtype == V_UINT16:
+        if base == V_UINT16:
             return struct.unpack("<H", raw[:2])[0]
-        if vtype == V_INT16:
+        if base == V_INT16:
             return struct.unpack("<h", raw[:2])[0]
-        if vtype in (V_UINT32, V_HEX32):
+        if base in (V_UINT32, V_HEX32):
             return struct.unpack("<I", raw[:4])[0]
-        if vtype == V_INT32:
+        if base == V_INT32:
             return struct.unpack("<i", raw[:4])[0]
-        if vtype in (V_UINT64, V_HEX64):
+        if base in (V_UINT64, V_HEX64):
             return struct.unpack("<Q", raw[:8])[0]
-        if vtype == V_INT64:
+        if base == V_INT64:
             return struct.unpack("<q", raw[:8])[0]
-        if vtype == V_BOOL:
+        if base == V_BOOL:
             return bool(struct.unpack("<I", raw[:4])[0]) if len(raw) >= 4 else None
-        if vtype == V_REAL32:
+        if base == V_REAL32:
             return struct.unpack("<f", raw[:4])[0]
-        if vtype == V_REAL64:
+        if base == V_REAL64:
             return struct.unpack("<d", raw[:8])[0]
-        if vtype == V_FILETIME:
+        if base == V_FILETIME:
             return filetime_to_dt(struct.unpack("<Q", raw[:8])[0])
-        if vtype in (V_SIZET,):
+        if base == V_SYSTIME:
+            y, mo, _dow, d, h, mi, s, ms = struct.unpack("<8H", raw[:16])
+            try:
+                return datetime(y, mo, d, h, mi, s, ms * 1000)
+            except ValueError:
+                return None
+        if base == V_SIZET:
             return struct.unpack("<Q", raw[:8])[0] if len(raw) >= 8 else struct.unpack("<I", raw[:4])[0]
-        if vtype == V_GUID:
-            return "%s-%s-%s-%s-%s" % (raw[0:4].hex(), raw[4:6].hex(), raw[6:8].hex(),
-                                       raw[8:10].hex(), raw[10:16].hex())
+        if base == V_GUID:
+            return guid_text(raw)
+        if base == V_SID:
+            return sid_text(raw)
+        if base == V_BINXML:
+            sub = BinXml(raw, 0, self.chunk, chunk_off or 0)
+            try:
+                return sub.parse()
+            except Exception:
+                return None
         return raw
 
-    def read_value(self, vtype, size):
-        """Read one value whose byte length follows from its type and size field."""
-        if vtype == V_STRING:
-            nbytes = 2 * size          # a string's size is a character count
-        else:
-            nbytes = size
-        raw = self.data[self.pos:self.pos + nbytes]
-        self.pos += nbytes
-        return self.decode(vtype, raw)
-
-    def read_stream_value(self):
-        """One value from the record's value run: size(u16), type(u8), data."""
-        size = self.u16()
-        vtype = self.byte()
-        if vtype & ARRAY_FLAG:
-            base = vtype & ~ARRAY_FLAG
-            if base == V_STRING:
-                raw = self.data[self.pos:self.pos + 2 * size]; self.pos += 2 * size
-                return [x for x in raw.decode("utf-16-le", "replace").split("\x00") if x]
-            return self.read_value(base, size)
-        return self.read_value(vtype, size)
-
-    def read_typed_value(self):
-        vtype = self.byte()
-        if vtype & ARRAY_FLAG:
-            count = self.u16()
-            items = []
-            for _ in range(count):
-                size = self.u16()
-                t = self.byte()
-                items.append(self.read_value(t & ~ARRAY_FLAG, size))
-            return items
-        size = self.u16()
-        return self.read_value(vtype, size)
-
-    def value_at(self, index):
-        """The record keeps its substitution values in one ordered run."""
-        while len(self.values) <= index:
-            if self.limit is not None and self.pos >= self.limit:
-                return None
-            self.values.append(self.read_stream_value())
-        return self.values[index]
-
-    def read_typed_value(self):
-        vtype = self.byte()
-        if vtype & ARRAY_FLAG:
-            count = self.u16()
-            items = []
-            for _ in range(count):
-                size = self.u16()
-                t = self.byte()
-                items.append(self.read_value(t & ~ARRAY_FLAG, size))
-            return items
-        size = self.u16()
-        return self.read_value(vtype, size)
+    def decode_array(self, base, raw):
+        """An array value: strings split on NUL, everything else is fixed width."""
+        if base in (V_STRING, V_ANSI):
+            enc = "utf-16-le" if base == V_STRING else "utf-8"
+            text = raw.decode(enc, "replace")
+            return [x for x in text.split("\x00") if x]
+        width = TYPE_WIDTH.get(base)
+        if not width:
+            return [raw]
+        return [self.decode(base, raw[i:i + width]) for i in range(0, len(raw) - width + 1, width)]
 
     # ---- names --------------------------------------------------------------
     def name_at(self, offset):
         """Element names are in the chunk string table, or inline at first use."""
         idx = offset - self.chunk_offset
         if 0 <= idx < len(self.data) - 8 and offset >= self.pos_in_chunk():
-            # first use: the name node sits ahead in this buffer (maybe padded)
+            # first use: the name node sits ahead in this buffer
             count = struct.unpack_from("<H", self.data, idx + 6)[0]
             raw = self.data[idx + 8:idx + 8 + 2 * count]
             text = raw.decode("utf-16-le", "replace")
@@ -405,12 +385,13 @@ class BinXml:
                 node = self.template_instance()
                 if root is None:
                     root = node
-            elif op == T_OPEN_START:
+                continue
+            if op == T_OPEN_START:
                 node = self.open_element(token >> 4)
                 if root is None:
                     root = node
-            else:
-                break
+                continue
+            break
         return root
 
     def open_element(self, flags=0):
@@ -421,6 +402,8 @@ class BinXml:
             self.pos += 4               # extra size field on big elements
         el = Element(name)
         while True:
+            if self.pos >= len(self.data):
+                return el
             token = self.byte()
             op = token & 0x0F
             if op == T_ATTRIBUTE:
@@ -428,23 +411,24 @@ class BinXml:
                 vtoken = self.byte()
                 vop = vtoken & 0x0F
                 if vop == T_VALUE:
-                    el.attrs[aname] = self.read_typed_value()
+                    el.attrs[aname] = self.read_value_token()
                 elif vop in (T_NORMAL_SUB, T_OPTIONAL_SUB):
-                    el.attrs[aname] = self.take_substitution()
+                    el.attrs[aname] = self.take_substitution(vop)
                 else:
                     el.attrs[aname] = None
             elif op == T_CLOSE_START:
                 self.content(el)
-                break
+                return el
             elif op == T_CLOSE_EMPTY:
-                break
+                return el
             else:
                 self.pos -= 1
-                break
-        return el
+                return el
 
     def content(self, parent):
         while True:
+            if self.pos >= len(self.data):
+                return
             token = self.byte()
             op = token & 0x0F
             if op in (T_END, T_EOF):
@@ -452,46 +436,124 @@ class BinXml:
             if op == T_OPEN_START:
                 parent.children.append(self.open_element(token >> 4))
             elif op == T_VALUE:
-                parent.text = self.read_typed_value()
+                text = self.read_value_token()
+                if text is not None:
+                    parent.text = text if parent.text is None else parent.text
             elif op in (T_NORMAL_SUB, T_OPTIONAL_SUB):
-                parent.text = self.take_substitution()
+                value = self.take_substitution(op)
+                if isinstance(value, Element):
+                    parent.children.append(value)
+                elif value is not None:
+                    parent.text = value
+            elif op == T_CDATA:
+                n = self.u16()
+                text = self.data[self.pos:self.pos + 2 * n].decode("utf-16-le", "replace")
+                self.pos += 2 * n
+                if parent.text is None:
+                    parent.text = text
+            elif op == T_PI:
+                n = self.u16()
+                self.pos += 2 * n
             else:
                 return
 
-    def take_substitution(self):
-        """Substitution token: index(u16), type(u8). The value itself sits in the
-        record's value run, which follows the template instance."""
+    def read_value_token(self):
+        """A literal value token: type(byte) then the value in its own framing.
+
+        The token carries no size field of its own: a string is word-prefixed by
+        its character count, a binary blob by its byte count, and the fixed-size
+        types carry no prefix at all.
+        """
+        vtype = self.byte()
+        base = vtype & 0x7F
+        if base in (V_STRING, V_ANSI):
+            n = self.u16()
+            width = 2 if base == V_STRING else 1
+            raw = self.data[self.pos:self.pos + width * n]
+            self.pos += width * n
+        elif base == V_BINARY:
+            n = self.u16()
+            raw = self.data[self.pos:self.pos + n]
+            self.pos += n
+        elif vtype & ARRAY_FLAG and base in (V_STRING, V_ANSI):
+            n = self.u16()
+            width = 2 if base == V_STRING else 1
+            raw = self.data[self.pos:self.pos + width * n]
+            self.pos += width * n
+        else:
+            n = TYPE_WIDTH.get(base, 0)
+            raw = self.data[self.pos:self.pos + n]
+            self.pos += n
+        return self.decode(vtype, raw)
+
+    def take_substitution(self, op):
         index = self.u16()
-        self.byte()                     # declared type
-        if self.value_stream is not None:
-            return self.value_stream.value_at(index)
+        self.byte()                     # declared type, kept in the descriptor table
+        if 0 <= index < len(self.values):
+            return self.values[index]
         return None
 
+    # ---- the template instance and its value run ----------------------------
     def template_instance(self):
+        node_start = self.pos
         self.byte()                     # unknown
-        template_id = self.u32()
+        self.u32()                      # template id (first dword of the guid)
         template_offset = self.u32()
-        idx = template_offset - self.chunk_offset
-        resident = (0 <= idx < len(self.data) - 24 and template_offset >= self.pos_in_chunk())
-        if resident:
-            # the template is defined here for the first time
-            self.pos = idx
-            self.u32()                  # next template offset
-            self.u32()                  # template id again
-            self.pos += 12              # rest of the guid
-            data_length = self.u32()    # at node + 20
-            body_start = idx + 24
-            self.pos = body_start + data_length + 4   # value count, then the values
+        node_in_chunk = self.chunk_offset + node_start
+
+        if template_offset > node_in_chunk:
+            # defined here, first use: template node follows the instance header
+            tidx = template_offset - self.chunk_offset
+            data_length = struct.unpack_from("<I", self.data, tidx + 20)[0]
+            body_start = tidx + 24
             body = BinXml(self.data, body_start, self.chunk, self.chunk_offset)
-            body.value_stream = self
-            self.limit = len(self.data) - 4
-            return body.parse()
-        # a template defined earlier in the chunk: its values follow this header
-        self.pos += 4                             # value count, then the values
-        body = BinXml(self.chunk.data, template_offset, self.chunk, 0)
-        body.value_stream = self
-        self.limit = len(self.data) - 4
-        return body.parse()
+            values_pos = body_start + data_length
+        else:
+            # defined earlier in this chunk: body lives in the chunk buffer
+            data_length = struct.unpack_from("<I", self.chunk.data, template_offset + 20)[0]
+            body = BinXml(self.chunk.data, template_offset + 24, self.chunk, 0)
+            values_pos = self.pos
+
+        self.values = self.read_value_run(values_pos)
+        body.values = self.values
+        root = body.parse()
+        return root
+
+    def read_value_run(self, pos):
+        """count, then count descriptors (size, type, pad), then the values."""
+        if pos + 4 > len(self.data):
+            return []
+        count = struct.unpack_from("<I", self.data, pos)[0]
+        if count > 0x1000:
+            return []
+        desc = pos + 4
+        data_pos = desc + 4 * count
+        values = []
+        for i in range(count):
+            size = struct.unpack_from("<H", self.data, desc + 4 * i)[0]
+            vtype = self.data[desc + 4 * i + 2]
+            raw = self.data[data_pos:data_pos + size]
+            values.append(self.decode(vtype, raw, self.chunk_offset + data_pos))
+            data_pos += size
+        return values
+
+
+def guid_text(raw):
+    if len(raw) < 16:
+        return raw.hex()
+    a, b, c = struct.unpack_from("<IHH", raw, 0)
+    return "{%08x-%04x-%04x-%s-%s}" % (a, b, c, raw[8:10].hex(), raw[10:16].hex())
+
+
+def sid_text(raw):
+    if len(raw) < 8:
+        return raw.hex()
+    revision = raw[0]
+    count = raw[1]
+    authority = int.from_bytes(raw[2:8], "big")
+    subs = [struct.unpack_from("<I", raw, 8 + 4 * i)[0] for i in range(count)
+            if 8 + 4 * i + 4 <= len(raw)]
+    return "S-%d-%d%s" % (revision, authority, "".join("-%d" % s for s in subs))
 
 
 class EvtxFile:
